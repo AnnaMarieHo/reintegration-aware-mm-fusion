@@ -347,6 +347,8 @@ def parse_args():
         default="meld",
         help='data set name'
     )
+
+
     #------------------------------------------------------------------------------------------------
     ## ADDED FOR REINTEGRATION EXPERIMENTS
     parser.add_argument(
@@ -457,6 +459,16 @@ def parse_args():
             "masked-vs-ghost hidden cosine metrics over absence periods."
         ),
     )
+
+    parser.add_argument(
+        "--reint_matched_reset_missingness",
+        action="store_true",
+        help=(
+            "Run stable and masked trajectories with identical scene-GRU resets "
+            "at timesteps where the masked modality is absent."
+        ),
+    )
+
     #------------------------------------------------------------------------------------------------
     args = parser.parse_args()
     return args
@@ -789,6 +801,38 @@ if __name__ == '__main__':
                     'test': reint_test,
                     # 'test_all_zeros_audio': reint_test_all_zeros,
                 }
+
+                
+                # Ablation 1
+                # matched_reset_during_missingness=True
+                # matched_reset_at_reintegration=False
+
+                # Ablation 2
+                # matched_reset_during_missingness=True
+                # matched_reset_at_reintegration=True
+
+                # Ablation 3
+                # matched_reset_during_missingness=False
+                # matched_reset_at_reintegration=True
+
+                if getattr(args, "reint_matched_reset_missingness", False):
+                    with torch.no_grad():
+                        reint_test_matched_reset = server.run_reintegration_eval(
+                            dataloader_dict["test"],
+                            split_label="test_matched_reset_missingness",
+                            recovery_window=4,
+                            reset_scene_hidden_each_step=False,
+                            matched_reset_during_missingness=False,
+                            matched_reset_at_reintegration=True,
+                        )
+
+                    save_result_dict[f"fold{fold_idx}"][
+                        "reintegration_test_matched_reset_missingness"
+                    ] = reint_test_matched_reset
+
+                    reint_splits[
+                        "test_matched_reset_missingness"
+                    ] = reint_test_matched_reset
 
                 if getattr(args, "reint_reset_at_return", False):
                     with torch.no_grad():

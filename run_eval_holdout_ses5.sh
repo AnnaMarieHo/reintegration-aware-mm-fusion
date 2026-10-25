@@ -28,9 +28,9 @@ for FOLD in 1 2 3 4 5; do
   python -m reintegration.train \
     --eval_only --ckpt_path "${CKPT}" \
     --run_name "${COND}" \
-    --reint_reset_at_return \
     --client_schedule_seed 2 \
     --mask_modality "${MASK}" \
+    --reint_matched_reset_missingness \
     --dataset iemocap --data_dir "${DATA}" \
     --modality multimodal \
     --audio_feat mfcc --text_feat mobilebert \

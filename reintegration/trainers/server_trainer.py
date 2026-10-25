@@ -323,6 +323,9 @@ class Server(object):
         collect_fuse_attention: Optional[bool] = None,
         save_timestep_detail: Optional[bool] = None,
         run_ghost_pass: Optional[bool] = None,
+        matched_reset_during_missingness: bool = False,
+        matched_reset_at_reintegration: bool = False,
+
     ):
         """
         Per-timestep reintegration evaluation. the primary result.
@@ -457,6 +460,8 @@ class Server(object):
         recovery_timestep_detail = [] if save_timestep_detail else None
         fuse_timestep_detail = [] if (save_timestep_detail and _collect) else None
 
+
+
         scene_batch_idx = -1
         for batch_data in dataloader:
             scene_batch_idx += 1
@@ -494,6 +499,38 @@ class Server(object):
             else:
                 reint_reset_positions = None
 
+            shared_reset_positions = None
+
+            if (
+                matched_reset_during_missingness
+                or matched_reset_at_reintegration
+            ):
+                shared_reset_positions = torch.zeros(
+                    T,
+                    dtype=torch.bool,
+                    device=self.device,
+                )
+
+                # Reset both trajectories at every absent timestep
+                if matched_reset_during_missingness:
+                    shared_reset_positions |= (scene_mask == 0)
+
+                # Reset both trajectories immediately before modality return
+                if matched_reset_at_reintegration:
+                    return_positions = torch.zeros(
+                        T,
+                        dtype=torch.bool,
+                        device=self.device,
+                    )
+
+                    return_positions[1:] = (
+                        (scene_mask[:-1] == 0)
+                        & (scene_mask[1:] == 1)
+                    )
+
+                    shared_reset_positions |= return_positions
+
+
             # Stable pass — model in its trained condition
             ones_mask = torch.ones(T, device=self.device, dtype=torch.long)
             with torch.no_grad():
@@ -504,7 +541,7 @@ class Server(object):
                         ones_mask,
                         self.device,
                         reset_scene_hidden_each_step=False,
-                        reset_scene_hidden_at_positions=None,
+                        reset_scene_hidden_at_positions=shared_reset_positions,
                         return_fuse_attention=True,
                     )
                 else:
@@ -514,7 +551,8 @@ class Server(object):
                         ones_mask,
                         self.device,
                         reset_scene_hidden_each_step=False,
-                        reset_scene_hidden_at_positions=None,
+                        # reset_scene_hidden_at_positions=None,
+                        reset_scene_hidden_at_positions=shared_reset_positions,
                         return_fuse_attention=False,
                     )
                     stable_fuse_att_m = None
@@ -528,8 +566,9 @@ class Server(object):
                         scene_len_a, scene_len_b,
                         scene_mask,
                         self.device,
-                        reset_scene_hidden_each_step=reset_scene_hidden_each_step,
-                        reset_scene_hidden_at_positions=reint_reset_positions,
+                        reset_scene_hidden_each_step=False,
+                        # reset_scene_hidden_at_positions=reint_reset_positions,
+                        reset_scene_hidden_at_positions=shared_reset_positions,
                         return_fuse_attention=True,
                     )
                 else:
@@ -538,8 +577,9 @@ class Server(object):
                         scene_len_a, scene_len_b,
                         scene_mask,
                         self.device,
-                        reset_scene_hidden_each_step=reset_scene_hidden_each_step,
-                        reset_scene_hidden_at_positions=reint_reset_positions,
+                        reset_scene_hidden_each_step=False,
+                        # reset_scene_hidden_at_positions=reint_reset_positions,
+                        reset_scene_hidden_at_positions=shared_reset_positions,
                         return_fuse_attention=False,
 
                     )
@@ -960,6 +1000,8 @@ class Server(object):
             'delta_output_entropy_by_offset': {k: v for k, v in delta_output_entropy_by_offset.items()},
             'reset_scene_hidden_each_step': reset_scene_hidden_each_step,
             'reset_scene_hidden_at_reintegration': reset_scene_hidden_at_reintegration,
+            'matched_reset_during_missingness': matched_reset_during_missingness,
+            'matched_reset_at_reintegration': matched_reset_at_reintegration,
             'fuse_attention':       fuse_attention_summary,
             'recovery_timestep_detail': recovery_timestep_detail,
             **absence_results,

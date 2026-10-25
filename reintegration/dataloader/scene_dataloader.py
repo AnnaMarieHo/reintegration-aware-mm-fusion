@@ -155,7 +155,8 @@ class SceneDataset(Dataset):
             mask_np = generate_block_mask(
                 T,
                 block_length=9,
-                n_blocks=1,      # start with 1 block per scene
+                # block_length=3,
+                n_blocks=1,      # start with 1 block per scene 
                 min_gap=2,
                 seed=mask_seed,
             )

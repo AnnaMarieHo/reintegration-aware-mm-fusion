@@ -485,13 +485,26 @@ class SceneGRUWrapper(nn.Module):
             outs = []
 
             for t in range(T):
-                o, _ = self.scene_gru(
+                if mask_scene[t] == 0:
+                    h0 = torch.zeros_like(h0)
+
+                o, h0 = self.scene_gru(
                     embeddings[:, t:t + 1, :],
                     h0,
                 )
+
                 outs.append(o[:, 0, :])
 
             scene_out = torch.stack(outs, dim=0).squeeze(1)
+
+            # for t in range(T):
+            #     o, _ = self.scene_gru(
+            #         embeddings[:, t:t + 1, :],
+            #         h0,
+            #     )
+            #     outs.append(o[:, 0, :])
+
+            # scene_out = torch.stack(outs, dim=0).squeeze(1)
 
         elif reset_scene_hidden_at_positions is not None:
             h = torch.zeros(
