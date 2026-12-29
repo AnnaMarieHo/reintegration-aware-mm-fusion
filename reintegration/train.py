@@ -2,7 +2,7 @@
 Train temporal missingness model for the MELD dataset.
 Usage:
 
-python -m my_extensions.reintegration.train \
+python -m reintegration.train \
   --dataset iemocap \
   --data_dir /mnt/c/Users/aymie/Documents/UK_projects/masters-proj/my_extensions/reintegration/output \
   --modality multimodal \
@@ -13,13 +13,16 @@ python -m my_extensions.reintegration.train \
   --eval_only \
   --ckpt_path "/mnt/c/Users/aymie/Documents/UK_projects/masters-proj/my_extensions/reintegration/output/log/fed_avg/iemocap/mfcc_mobilebert/fuse_base/hid128_le1_lr001_bs16_sr10_ep100/fold2/model.pt"
 
-python -m my_extensions.reintegration.train \
-    --dataset meld \
+python -m reintegration.train \
+    --holdout_clients 8 9 \
+    --mask_modality audio \
+    --dataset iemocap \
+    --data_dir reintegration/output \
     --modality multimodal \
-    --audio_feat mfcc     
+    --audio_feat mfcc \
     --text_feat mobilebert \
     --fed_alg fed_avg \
-    --num_epochs 200 \
+    --num_epochs 60 \
     --local_epochs 1 \
     --sample_rate 1.0 \
     --batch_size 16 \
@@ -27,11 +30,13 @@ python -m my_extensions.reintegration.train \
     --learning_rate 0.01 \
     --en_att \
     --att_name fuse_base \
-    --availability_process markov
+    --availability_process markov \
+
 """
 import torch
 import json
 import random
+import re
 import numpy as np
 import torch.nn as nn
 import argparse, logging
@@ -44,13 +49,13 @@ from tqdm import tqdm
 from pathlib import Path
 
 
-from my_extensions.reintegration.constants import constants
-from my_extensions.reintegration.trainers.server_trainer import Server
-from my_extensions.reintegration.model.mm_models import SERClassifier, SceneGRUWrapper
-from my_extensions.reintegration.dataloader.dataload_manager import DataloadManager
+from reintegration.constants import constants
+from reintegration.trainers.server_trainer import Server, sanitize_for_json
+from reintegration.model.mm_models import SERClassifier, SceneGRUWrapper
+from reintegration.dataloader.dataload_manager import DataloadManager
 
 # from my_extensions.reintegration.trainers.fed_rs_trainer import ClientFedRS
-from my_extensions.reintegration.trainers.fed_avg_trainer import ClientFedAvg
+from reintegration.trainers.fed_avg_trainer import ClientFedAvg
 # from my_extensions.reintegration.trainers.scaffold_trainer import ClientScaffold
 
 import sys
@@ -72,6 +77,28 @@ def set_seed(seed):
     torch.cuda.manual_seed_all(seed)
     np.random.seed(seed)
     random.seed(seed)
+
+
+def fold_indices_for_run(args):
+    """
+    Training always uses folds 1..5. Eval-only runs a single fold when
+    --eval_fold is set or --ckpt_path contains .../fold{N}/... (typical layout).
+    """
+    if not getattr(args, 'eval_only', False):
+        return list(range(1, 6))
+    if getattr(args, 'eval_fold', None) is not None:
+        return [int(args.eval_fold)]
+    ckpt = getattr(args, 'ckpt_path', None)
+    if ckpt:
+        m = re.search(r'fold(\d+)', str(ckpt), re.IGNORECASE)
+        if m:
+            return [int(m.group(1))]
+    logging.warning(
+        "Eval-only: could not infer fold from --ckpt_path; running all folds 1..5 "
+        "(each loads the same checkpoint — prefer paths like .../fold3/model.pt)."
+    )
+    return list(range(1, 6))
+
 
 def parse_args():
     # read path config files
@@ -129,7 +156,33 @@ def parse_args():
         default='multihead',
         help='attention name'
     )
-    
+
+    parser.add_argument(
+        '--audio_only',
+        type=bool,
+        default=False,
+        help='use audio modality only (text branch zeroed before fusion)',
+    )
+    parser.add_argument(
+        '--en_audio_only',
+        dest='audio_only',
+        action='store_true',
+        help='enable audio-only mode (text branch zeroed before fusion)',
+    )
+
+    parser.add_argument(
+        '--text_only',
+        type=bool,
+        default=False,
+        help='use text modality only (audio branch zeroed before fusion)',
+    )
+    parser.add_argument(
+        '--en_text_only',
+        dest='text_only',
+        action='store_true',
+        help='enable text-only mode (audio branch zeroed before fusion)',
+    )
+
     parser.add_argument(
         '--learning_rate', 
         default=0.01,
@@ -265,6 +318,16 @@ def parse_args():
     )
 
     parser.add_argument(
+        "--reint_reset_at_return",
+        action="store_true",
+        help=(
+            "Run an additional reintegration-boundary ablation. "
+            "Scene-GRU state evolves normally during absence, then is reset "
+            "immediately before each 0->1 modality-return timestep."
+        ),
+    )
+
+    parser.add_argument(
         '--label_nosiy_level', 
         type=float, 
         default=0.1,
@@ -284,6 +347,8 @@ def parse_args():
         default="meld",
         help='data set name'
     )
+
+
     #------------------------------------------------------------------------------------------------
     ## ADDED FOR REINTEGRATION EXPERIMENTS
     parser.add_argument(
@@ -311,6 +376,110 @@ def parse_args():
         action="store_true",
         help="Skip training; load checkpoint and run reintegration eval only (use with --ckpt_path).",
     )
+    parser.add_argument(
+        "--eval_fold",
+        type=int,
+        default=None,
+        choices=(1, 2, 3, 4, 5),
+        help=(
+            "Eval-only: run this fold only (default: parse fold N from --ckpt_path "
+            "when it contains .../foldN/...)."
+        ),
+    )
+    parser.add_argument(
+        "--mask_modality",
+        type=str,
+        default="audio",
+        choices=("audio", "text"),
+        help="Which modality the Markov mask is applied to during reintegration eval (default: audio).",
+    )
+    parser.add_argument(
+        "--holdout_clients",
+        type=str,
+        nargs="*",
+        default=[],
+        help=(
+            "Client IDs to hold out from FL training (e.g. --holdout_clients 8 9). "
+            "Held-out clients are excluded from every FL round but are evaluated on "
+            "UAR and reintegration metrics after training completes."
+        ),
+    )
+    parser.add_argument(
+        "--run_name",
+        type=str,
+        default=None,
+        help=(
+            "Optional extra directory segment under log/... and result/... so parallel "
+            "jobs (e.g. different --mask_modality or holdout) do not overwrite checkpoints "
+            "and result.json. Use a short filesystem-safe label, e.g. mask_text_ses5."
+        ),
+    )
+    parser.add_argument(
+        "--client_schedule_seed",
+        type=int,
+        default=None,
+        help=(
+            "If set, FedAvg partial-participation subsamples use "
+            "seed + 100000*fold_idx + round (same fold/round index as before). "
+            "Use the same value across runs to match client schedules across experiments; "
+            "omit to keep the legacy schedule (100000*fold_idx + round only)."
+        ),
+    )
+    parser.add_argument(
+        "--reint_reset_scene_hidden",
+        action="store_true",
+        help=(
+            "After standard reintegration eval, run again with scene GRU hidden reset "
+            "every utterance (zero h0 each step) — utterance-level recovery ablation."
+        ),
+    )
+    parser.add_argument(
+        "--reint_collect_fuse_attention",
+        action="store_true",
+        help=(
+            "During reintegration eval, collect FuseBase attention entropy on the masked pass "
+            "at reintegration timesteps vs stable-present timesteps (requires fuse_base)."
+        ),
+    )
+    parser.add_argument(
+        "--reint_save_timestep_detail",
+        action="store_true",
+        help=(
+            "Add recovery_timestep_detail (per window timestep) and fuse attention "
+            "timestep_detail to reintegration JSON — fine-grained rows keyed by "
+            "scene_batch_idx and t_abs."
+        ),
+    )
+    parser.add_argument(
+        "--reint_ghost_pass",
+        action="store_true",
+        help=(
+            "During reintegration eval, run a third ghost forward pass (null absent "
+            "modality after its RNN, before fusion) and record stable-vs-ghost and "
+            "masked-vs-ghost hidden cosine metrics over absence periods."
+        ),
+    )
+
+    parser.add_argument(
+        "--reint_matched_reset_missingness",
+        action="store_true",
+        help=(
+            "Run stable and masked trajectories with identical scene-GRU resets "
+            "at timesteps where the masked modality is absent."
+        ),
+    )
+
+    parser.add_argument(
+        "--reint_collect_modality_contribution",
+        action="store_true",
+        help=(
+            "During reintegration eval, measure instantaneous counterfactual "
+            "modality contribution at every timestep. The full-modality and "
+            "modality-removed utterance are evaluated from the same stable "
+            "scene-GRU history so the measurement is not contaminated by "
+            "accumulated missingness."
+        ),
+    )
     #------------------------------------------------------------------------------------------------
     args = parser.parse_args()
     return args
@@ -319,6 +488,14 @@ if __name__ == '__main__':
 
     # argument parser
     args = parse_args()
+    if getattr(args, "client_schedule_seed", None) is not None:
+        logging.info(
+            "Client schedule seed is set (%s): per-round FL subsamples match other runs using the same seed.",
+            args.client_schedule_seed,
+        )
+    fold_list = fold_indices_for_run(args)
+    if args.eval_only:
+        logging.info("Eval-only: will run fold(s) %s", fold_list)
 
     # data manager
     dm = DataloadManager(args)
@@ -358,7 +535,7 @@ if __name__ == '__main__':
 
         shuffle    = client_id not in ['dev', 'test']
         # apply_mask=True for all splits so that dev/test dataloaders carry Markov
-        # masks. Training ignores scene_mask (stable-only, Phase 1). Dev/test need
+        # masks. Training ignores scene_mask (stable-only). Dev/test need
         # the masks so run_reintegration_eval() can locate reintegration events
         # (mask[t-1]==0, mask[t]==1) and run the stable vs masked contrast.
         # server.inference() uses the stable condition for UAR tracking throughout.
@@ -391,10 +568,7 @@ if __name__ == '__main__':
                 apply_mask      = apply_mask,
             )
         
-    # pdb.set_trace()
-    # We perform 5 fold experiments with 5 seeds
-    # for fold_idx in range(1, 6):
-    for fold_idx in range(1, 6):
+    for fold_idx in fold_list:
         # number of clients
         client_ids = [client_id for client_id in dm.client_ids if client_id not in ['dev', 'test']]
         num_of_clients = len(client_ids)
@@ -414,11 +588,14 @@ if __name__ == '__main__':
             d_hid=args.hid_size,
             en_att=args.att,
             att_name=args.att_name,
+            audio_only=args.audio_only,
+            text_only=args.text_only,
         )
         global_model = SceneGRUWrapper(
             utterance_encoder=utterance_encoder,
             num_classes=constants.num_class_dict[args.dataset],
             d_hid=args.hid_size,
+            mask_modality=args.mask_modality,
         )
         global_model = global_model.to(device)
 
@@ -433,19 +610,23 @@ if __name__ == '__main__':
 
         server.initialize_log(fold_idx)
         server.sample_clients(
-            num_of_clients, 
-            sample_rate=args.sample_rate
+            num_of_clients,
+            sample_rate=args.sample_rate,
+            fold_idx=fold_idx,
         )
 
         # save json path
-        save_json_path = Path(os.path.realpath(__file__)).parents[2].joinpath(
-            'result', 
+        _result_parts = [
+            'result',
             args.fed_alg,
             args.dataset,
             server.feature,
             server.att,
-            server.model_setting_str
-        )
+            server.model_setting_str,
+        ]
+        if getattr(args, 'run_name', None) and str(args.run_name).strip():
+            _result_parts.append(str(args.run_name).strip())
+        save_json_path = Path(os.path.realpath(__file__)).parents[2].joinpath(*_result_parts)
         Path.mkdir(
             save_json_path, 
             parents=True, 
@@ -466,6 +647,10 @@ if __name__ == '__main__':
             server.result_path = Path(args.ckpt_path).parent
             save_result_dict[f'fold{fold_idx}'] = {}
 
+        holdout_set = set(str(c) for c in args.holdout_clients)
+        if holdout_set:
+            logging.info("Holdout clients (excluded from FL training): %s", sorted(holdout_set))
+
         # Training steps (skipped when --eval_only)
         for epoch in range(0 if args.eval_only else int(args.num_epochs)):
             # define list varibles that saves the weights, loss, num_sample, etc.
@@ -475,6 +660,9 @@ if __name__ == '__main__':
             for idx in server.clients_list[epoch]:
                 # Local training
                 client_id = client_ids[idx]
+                # Skip held-out clients — they are never used for training
+                if client_id in holdout_set:
+                    continue
                 dataloader = dataloader_dict[client_id]
                 if dataloader is None:
                     skip_client_ids.append(client_id)
@@ -564,18 +752,15 @@ if __name__ == '__main__':
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        # Free the per-epoch result accumulator — it has served its purpose
-        # (best checkpoint already saved to disk by log_epoch_result).
-        # Holding all 200 rounds of train/dev/test result dicts in memory
-        # through the reintegration eval is unnecessary.
         server.result_dict.clear()
 
         #------------------------------------------------------------------------------------------------
-        ## REINTEGRATION EVAL — Phase 1 primary result
+        ## REINTEGRATION EVAL 
         # Runs once after FL training completes, on the best checkpoint
         # (selected by dev UAR). The model was trained stable-only and has
         # never seen audio absence. Any positive mean_delta at offset 0
         # is the unmitigated reintegration cost.
+        
         _reint_ok = (
             getattr(args, 'availability_process', None) == 'markov'
             and dataloader_dict is not None
@@ -589,6 +774,8 @@ if __name__ == '__main__':
             dataloader_dict.get('test') is not None if dataloader_dict else False,
             _reint_ok,
         )
+        reint_splits = None
+        holdout_reint_detail = {}
         if _reint_ok:
             try:
                 # Load best checkpoint before running reintegration eval
@@ -602,52 +789,183 @@ if __name__ == '__main__':
                     logging.warning("Reintegration eval: no checkpoint found, using final model weights")
 
                 with torch.no_grad():
-                    reint_dev  = server.run_reintegration_eval(dataloader_dict['dev'])
-                    reint_test = server.run_reintegration_eval(dataloader_dict['test'])
-                    reint_test_all_zeros = server.run_reintegration_eval(
-                        dataloader_dict['test_all_zeros_audio']
+                    reint_dev = server.run_reintegration_eval(
+                        dataloader_dict['dev'], split_label='dev', recovery_window=4
                     )
+                    reint_test = server.run_reintegration_eval(
+                        # dataloader_dict['test'], split_label='test'
+                        dataloader_dict['test'], split_label='test', recovery_window=4
+                    )
+                    # reint_test_all_zeros = server.run_reintegration_eval(
+                    #     dataloader_dict['test_all_zeros_audio'],
+                    #     split_label='test_all_zeros_audio',
+                    # )
+                logging.info(
+                    "Reintegration eval order (see [dev] / [test] / [test_all_zeros_audio] "
+                    "prefixes on the detailed lines above): dev → test → test_all_zeros_audio."
+                )
                 save_result_dict[f'fold{fold_idx}']['reintegration_dev']  = reint_dev
                 save_result_dict[f'fold{fold_idx}']['reintegration_test'] = reint_test
-                save_result_dict[f'fold{fold_idx}']['reintegration_test_all_zeros_audio'] = reint_test_all_zeros
-                logging.info(
-                    "Reintegration dev:  mean_delta=%.4f, n_events=%d, "
-                    "UAR_stable=%.2f%%, UAR_masked=%.2f%%",
-                    reint_dev['mean_delta'], reint_dev['n_reint_events'],
-                    reint_dev['uar_stable'], reint_dev['uar_masked']
-                )
-                dev_curve = reint_dev.get('mean_delta_by_offset', {})
-                if dev_curve:
-                    curve_str = ', '.join(
-                        f'+{k}:{v:.4f}' for k, v in sorted(dev_curve.items())
-                    )
-                    logging.info("Dev  recovery curve: %s", curve_str)
+                # save_result_dict[f'fold{fold_idx}']['reintegration_test_all_zeros_audio'] = reint_test_all_zeros
+                reint_splits = {
+                    'dev': reint_dev,
+                    'test': reint_test,
+                    # 'test_all_zeros_audio': reint_test_all_zeros,
+                }
 
-                logging.info(
-                    "Reintegration test: mean_delta=%.4f, n_events=%d, "
-                    "UAR_stable=%.2f%%, UAR_masked=%.2f%%",
-                    reint_test['mean_delta'], reint_test['n_reint_events'],
-                    reint_test['uar_stable'], reint_test['uar_masked']
-                )
-                logging.info(
-                    "Reintegration test (all-zeros audio ablation): n_events=%d, "
-                    "UAR_stable=%.2f%%, UAR_masked=%.2f%%, delta_uar=%.2f%%",
-                    reint_test_all_zeros['n_reint_events'],
-                    reint_test_all_zeros['uar_stable'], reint_test_all_zeros['uar_masked'],
-                    reint_test_all_zeros['delta_uar']
-                )
-                test_curve = reint_test.get('mean_delta_by_offset', {})
-                if test_curve:
-                    curve_str = ', '.join(
-                        f'+{k}:{v:.4f}' for k, v in sorted(test_curve.items())
-                    )
-                    logging.info("Test recovery curve: %s", curve_str)
+                
+                # Ablation 1
+                # matched_reset_during_missingness=True
+                # matched_reset_at_reintegration=False
+
+                # Ablation 2
+                # matched_reset_during_missingness=True
+                # matched_reset_at_reintegration=True
+
+                # Ablation 3
+                # matched_reset_during_missingness=False
+                # matched_reset_at_reintegration=True
+
+                if getattr(args, "reint_matched_reset_missingness", False):
+                    with torch.no_grad():
+                        reint_test_matched_reset = server.run_reintegration_eval(
+                            dataloader_dict["test"],
+                            split_label="test_matched_reset_missingness",
+                            recovery_window=4,
+                            reset_scene_hidden_each_step=False,
+                            matched_reset_during_missingness=False,
+                            matched_reset_at_reintegration=True,
+                        )
+
+                    save_result_dict[f"fold{fold_idx}"][
+                        "reintegration_test_matched_reset_missingness"
+                    ] = reint_test_matched_reset
+
+                    reint_splits[
+                        "test_matched_reset_missingness"
+                    ] = reint_test_matched_reset
+
+                if getattr(args, "reint_reset_at_return", False):
+                    with torch.no_grad():
+                        reint_test_return_reset = server.run_reintegration_eval(
+                            dataloader_dict["test"],
+                            split_label="test",
+                            recovery_window=4,
+                            reset_scene_hidden_each_step=False,
+                            reset_scene_hidden_at_reintegration=True,
+                        )
+
+                    save_result_dict[f"fold{fold_idx}"][
+                        "reintegration_test_reset_at_return"
+                    ] = reint_test_return_reset
+
+                    reint_splits[
+                        "test_reset_at_return"
+                    ] = reint_test_return_reset
+                    
+
+                if getattr(args, 'reint_reset_scene_hidden', False):
+                    with torch.no_grad():
+                        reint_dev_reset = server.run_reintegration_eval(
+                            dataloader_dict['dev'],
+                            split_label='dev',
+                            reset_scene_hidden_each_step=True,
+                        )
+                        reint_test_reset = server.run_reintegration_eval(
+                            dataloader_dict['test'],
+                            split_label='test',
+                            recovery_window=4,
+                            reset_scene_hidden_each_step=True,
+                        )
+                        # reint_test_all_zeros_reset = server.run_reintegration_eval(
+                        #     dataloader_dict['test_all_zeros_audio'],
+                        #     split_label='test_all_zeros_audio',
+                        #     reset_scene_hidden_each_step=True,
+                        # )
+                    save_result_dict[f'fold{fold_idx}'][
+                        'reintegration_dev_reset_scene_hidden'
+                    ] = reint_dev_reset
+                    save_result_dict[f'fold{fold_idx}'][
+                        'reintegration_test_reset_scene_hidden'
+                    ] = reint_test_reset
+                    # save_result_dict[f'fold{fold_idx}'][
+                    #     'reintegration_test_all_zeros_audio_reset_scene_hidden'
+                    # ] = reint_test_all_zeros_reset
+                    reint_splits['dev_reset_scene_hidden'] = reint_dev_reset
+                    reint_splits['test_reset_scene_hidden'] = reint_test_reset
+                    # reint_splits['test_all_zeros_audio_reset_scene_hidden'] = (
+                    #     reint_test_all_zeros_reset
+                    # )
             except Exception as e:
                 logging.exception("Reintegration eval failed: %s", e)
                 print("Reintegration eval FAILED:", e)
         else:
             logging.info("Reintegration: skipped (need markov + dev + test loaders).")
             print("Reintegration: skipped (need markov + dev + test loaders).")
+        #------------------------------------------------------------------------------------------------
+        ## HOLDOUT CLIENT EVAL
+        # Run inference + reintegration eval on clients that were withheld from FL training.
+        # The best checkpoint (already loaded above) is used throughout.
+        if holdout_set:
+            save_result_dict[f'fold{fold_idx}']['holdout'] = {}
+            for hcid in sorted(holdout_set):
+                if hcid not in dataloader_dict:
+                    logging.warning("Holdout client %s has no dataloader, skipping.", hcid)
+                    continue
+                try:
+                    with torch.no_grad():
+                        server.inference(dataloader_dict[hcid])
+                    ho_uar = server.result.get('uar', float('nan'))
+                    ho_acc = server.result.get('acc', float('nan'))
+                    logging.info(
+                        "Holdout client %s — UAR: %.2f%%, Acc: %.2f%%", hcid, ho_uar, ho_acc
+                    )
+                    ho_result = {'uar': ho_uar, 'acc': ho_acc}
+
+                    if _reint_ok:
+                        try:
+                            with torch.no_grad():
+                                reint_ho = server.run_reintegration_eval(
+                                    dataloader_dict[hcid],
+                                    split_label=f'holdout_{hcid}',
+                                )
+                            ho_result['reintegration'] = reint_ho
+                            if getattr(args, 'reint_reset_scene_hidden', False):
+                                with torch.no_grad():
+                                    reint_ho_reset = server.run_reintegration_eval(
+                                        dataloader_dict[hcid],
+                                        split_label=f'holdout_{hcid}',
+                                        reset_scene_hidden_each_step=True,
+                                    )
+                                ho_result['reintegration_reset_scene_hidden'] = (
+                                    reint_ho_reset
+                                )
+                        except Exception as e:
+                            logging.exception("Holdout reintegration eval failed for client %s: %s", hcid, e)
+                        if _reint_ok and 'reintegration' in ho_result:
+                            holdout_reint_detail[str(hcid)] = ho_result['reintegration']
+
+                    save_result_dict[f'fold{fold_idx}']['holdout'][hcid] = ho_result
+                except Exception as e:
+                    logging.exception("Holdout inference failed for client %s: %s", hcid, e)
+        if reint_splits is not None:
+            _detail_path = save_json_path.joinpath(f'reintegration_detailed_fold{fold_idx}.json')
+            _detail_payload = {
+                'meta': {
+                    'fold_idx': fold_idx,
+                    'client_schedule_seed': getattr(args, 'client_schedule_seed', None),
+                    'mask_modality': getattr(args, 'mask_modality', None),
+                    'dataset': args.dataset,
+                    'availability_process': getattr(args, 'availability_process', None),
+                },
+                'splits': reint_splits,
+                'holdout': holdout_reint_detail,
+            }
+            server.save_json_file(
+                sanitize_for_json(_detail_payload),
+                _detail_path,
+            )
+            logging.info('Wrote per-event reintegration lists (delta_by_offset) to %s', _detail_path)
         #------------------------------------------------------------------------------------------------
         # output to results
         server.save_json_file(
