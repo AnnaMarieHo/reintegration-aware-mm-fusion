@@ -14,7 +14,7 @@ COND="mask_text_audio_live"
 # COND="text_zero_audio_live"
 # --reint_reset_at_return \
 # --reint_reset_scene_hidden \
-#
+# --reint_matched_reset_missingness \
 MASK="text"
 # MASK="audio"
 # EXTRA="" for live multimodal; for zero conditions add --en_audio_only or --en_text_only
@@ -30,7 +30,6 @@ for FOLD in 1 2 3 4 5; do
     --run_name "${COND}" \
     --client_schedule_seed 2 \
     --mask_modality "${MASK}" \
-    --reint_matched_reset_missingness \
     --dataset iemocap --data_dir "${DATA}" \
     --modality multimodal \
     --audio_feat mfcc --text_feat mobilebert \
@@ -40,6 +39,7 @@ for FOLD in 1 2 3 4 5; do
     --reint_collect_fuse_attention \
     --reint_save_timestep_detail \
     --reint_ghost_pass \
+    --reint_collect_modality_contribution \
     2>&1 | tee "${OUT}/eval_${COND}_fold${FOLD}.log"
 
   # Copy only the matching detailed JSON (written under masters-proj/result/...)

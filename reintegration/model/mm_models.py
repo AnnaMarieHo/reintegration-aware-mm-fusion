@@ -497,14 +497,6 @@ class SceneGRUWrapper(nn.Module):
 
             scene_out = torch.stack(outs, dim=0).squeeze(1)
 
-            # for t in range(T):
-            #     o, _ = self.scene_gru(
-            #         embeddings[:, t:t + 1, :],
-            #         h0,
-            #     )
-            #     outs.append(o[:, 0, :])
-
-            # scene_out = torch.stack(outs, dim=0).squeeze(1)
 
         elif reset_scene_hidden_at_positions is not None:
             h = torch.zeros(
@@ -576,9 +568,132 @@ class SceneGRUWrapper(nn.Module):
         return preds, scene_out
 
 
-"""
-Remaining classes — UNCHANGED
-"""
+    def counterfactual_modality_logits(
+        self,
+        x_a_scene,
+        x_b_scene,
+        len_a_scene,
+        len_b_scene,
+        device,
+        encoding_mode: str = "standard",
+    ):
+        """
+        Measure instantaneous contribution of the target modality at every
+        utterance while holding prior scene history fixed.
+
+        For each timestep t:
+
+            full:
+                p(y_t | full utterance_t, stable h_{t-1})
+
+            removed:
+                p(y_t | target modality removed at utterance_t,
+                        same stable h_{t-1})
+
+        After the comparison at timestep t, only the full-modality trajectory
+        updates the recurrent state used at timestep t+1.
+
+        The removed-modality comparison at t contains no accumulated
+        missingness history. It measures the instantaneous counterfactual
+        contribution of the target modality in the current temporal context.
+
+        Which modality is removed is controlled by self.mask_modality.
+
+        Returns
+        -------
+        logits_full : Tensor, shape (T, num_classes)
+        logits_removed : Tensor, shape (T, num_classes)
+        """
+
+        T = len(x_a_scene)
+
+        stable_mask = torch.ones(
+            T,
+            device=device,
+            dtype=torch.long,
+        )
+
+        removed_mask = torch.zeros(
+            T,
+            device=device,
+            dtype=torch.long,
+        )
+
+        # Full-modality utterance representations.
+        full_embeddings, _, _ = self.encode_utterances(
+            x_a_scene,
+            x_b_scene,
+            len_a_scene,
+            len_b_scene,
+            stable_mask,
+            device,
+            return_fuse_attention=False,
+            encoding_mode=encoding_mode,
+        )
+
+        # Same utterances, but with the target modality removed.
+        removed_embeddings, _, _ = self.encode_utterances(
+            x_a_scene,
+            x_b_scene,
+            len_a_scene,
+            len_b_scene,
+            removed_mask,
+            device,
+            return_fuse_attention=False,
+            encoding_mode=encoding_mode,
+        )
+
+        # Match normal forward() behavior.
+        full_embeddings = self.dropout(full_embeddings)
+        removed_embeddings = self.dropout(removed_embeddings)
+
+        B = full_embeddings.shape[0]
+
+        # Full GRU hidden tensor, not only the top-layer output.
+        h_stable = torch.zeros(
+            self.scene_gru.num_layers,
+            B,
+            self.d_hid,
+            device=full_embeddings.device,
+            dtype=full_embeddings.dtype,
+        )
+
+        logits_full = []
+        logits_removed = []
+
+        for t in range(T):
+
+            # Both conditions begin from the same prior hidden state.
+            h_prev = h_stable
+
+            # Full-modality utterance.
+            out_full, h_full_next = self.scene_gru(
+                full_embeddings[:, t:t + 1, :],
+                h_prev,
+            )
+
+            # Counterfactual removal at this timestep only.
+            # Do NOT propagate this hidden state forward.
+            out_removed, _ = self.scene_gru(
+                removed_embeddings[:, t:t + 1, :],
+                h_prev,
+            )
+
+            pred_full = self.scene_classifier(out_full[:, 0, :])
+            pred_removed = self.scene_classifier(out_removed[:, 0, :])
+
+            logits_full.append(pred_full.squeeze(0))
+            logits_removed.append(pred_removed.squeeze(0))
+
+            # Temporal history for the next timestep remains the
+            # continuously available / stable trajectory.
+            h_stable = h_full_next
+
+        logits_full = torch.stack(logits_full, dim=0)
+        logits_removed = torch.stack(logits_removed, dim=0)
+
+        return logits_full, logits_removed
+
 
 class Conv1dEncoder(nn.Module):
     def __init__(self, input_dim: int, n_filters: int, dropout: float=0.1):

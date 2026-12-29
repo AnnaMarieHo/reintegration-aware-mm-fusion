@@ -149,17 +149,17 @@ class SceneDataset(Dataset):
         mask_seed = scene_id_to_seed(scene_id)
 
         if self.apply_mask:
-            # mask_np = generate_markov_mask(
-            #     T, self.p_stay_absent, self.p_stay_present, seed=mask_seed
-            # )
-            mask_np = generate_block_mask(
-                T,
-                block_length=9,
-                # block_length=3,
-                n_blocks=1,      # start with 1 block per scene 
-                min_gap=2,
-                seed=mask_seed,
+            mask_np = generate_markov_mask(
+                T, self.p_stay_absent, self.p_stay_present, seed=mask_seed
             )
+            # mask_np = generate_block_mask(
+            #     T,
+            #     block_length=9,
+            #     # block_length=3,
+            #     n_blocks=1,      # start with 1 block per scene 
+            #     min_gap=2,
+            #     seed=mask_seed,
+            # )
         else:
             mask_np = np.ones(T, dtype=np.int64)
 

@@ -325,6 +325,7 @@ class Server(object):
         run_ghost_pass: Optional[bool] = None,
         matched_reset_during_missingness: bool = False,
         matched_reset_at_reintegration: bool = False,
+        collect_modality_contribution: Optional[bool] = None,
 
     ):
         """
@@ -414,6 +415,15 @@ class Server(object):
                 getattr(self.args, 'reint_save_timestep_detail', False)
             )
 
+        if collect_modality_contribution is None:
+            collect_modality_contribution = bool(
+                getattr(
+                    self.args,
+                    "reint_collect_modality_contribution",
+                    False,
+                )
+            )
+
         if run_ghost_pass is None:
             run_ghost_pass = bool(getattr(self.args, 'reint_ghost_pass', False))
 
@@ -458,6 +468,9 @@ class Server(object):
         fuse_ent_reint = []
         fuse_ent_stable = []
         recovery_timestep_detail = [] if save_timestep_detail else None
+        modality_contribution_timestep_detail = (
+            [] if collect_modality_contribution else None
+        )
         fuse_timestep_detail = [] if (save_timestep_detail and _collect) else None
 
 
@@ -585,6 +598,126 @@ class Server(object):
                     )
                     masked_fuse_att_m = None
                     masked_a_len_used = None
+            
+            # Instantaneous counterfactual modality contribution - measures current modality
+            # contribution without accumulated missingness contamination.
+            #
+            # At every timestep:
+            #   full utterance and modality-removed utterance are evaluated
+            #   from the same stable scene-GRU history.
+            
+            if collect_modality_contribution:
+
+                with torch.no_grad():
+                    (
+                        cf_logits_full,
+                        cf_logits_removed,
+                    ) = self.global_model.counterfactual_modality_logits(
+                        scene_x_a,
+                        scene_x_b,
+                        scene_len_a,
+                        scene_len_b,
+                        self.device,
+                        encoding_mode="standard",
+                    )
+
+                cf_log_p_full = F.log_softmax(
+                    cf_logits_full,
+                    dim=-1,
+                )
+
+                cf_log_p_removed = F.log_softmax(
+                    cf_logits_removed,
+                    dim=-1,
+                )
+
+                cf_p_full = cf_log_p_full.exp()
+
+                # counterfactual full-modality path should reproduce the normal
+                # stable forward pass up to small floating-point differences.
+                max_stable_diff = float(
+                    torch.max(
+                        torch.abs(cf_logits_full - preds_stable)
+                    ).item()
+                )
+
+                if max_stable_diff > 1e-4:
+                    logging.warning(
+                        "%sCounterfactual stable-path mismatch: "
+                        "max |logit difference| = %.8f",
+                        f"[{split_label}] " if split_label else "",
+                        max_stable_diff,
+                    )
+
+                for t in range(T):
+
+                    # KL( P_full || P_removed)
+
+                    contribution_kl = float(
+                        torch.sum(
+                            cf_p_full[t]
+                            * (
+                                cf_log_p_full[t]
+                                - cf_log_p_removed[t]
+                            )
+                        ).item()
+                    )
+
+                    y_idx = int(scene_labels[t].item())
+
+                    # Positive:
+                    # removing modality lowers probability of the true class.
+                    #
+                    # Negative:
+                    # removing modality actually raises probability of the true class.
+                    contribution_logp_gap = float(
+                        (
+                            cf_log_p_full[t, y_idx]
+                            - cf_log_p_removed[t, y_idx]
+                        ).item()
+                    )
+
+                    pred_full_cf = int(
+                        cf_logits_full[t].argmax(dim=-1).item()
+                    )
+
+                    pred_removed_cf = int(
+                        cf_logits_removed[t].argmax(dim=-1).item()
+                    )
+
+                    is_reintegration = bool(
+                        t > 0
+                        and int(scene_mask[t - 1].item()) == 0
+                        and int(scene_mask[t].item()) == 1
+                    )
+
+                    modality_contribution_timestep_detail.append(
+                        {
+                            "scene_batch_idx": int(scene_batch_idx),
+                            "t": int(t),
+                            "mask_modality": str(self.args.mask_modality),
+                            "markov_mask_t": int(scene_mask[t].item()),
+                            "is_reintegration": is_reintegration,
+                            "y_true": y_idx,
+
+                            "pred_full_cf": pred_full_cf,
+                            "pred_removed_cf": pred_removed_cf,
+
+                            "correct_full_cf": int(
+                                pred_full_cf == y_idx
+                            ),
+
+                            "correct_removed_cf": int(
+                                pred_removed_cf == y_idx
+                            ),
+
+                            "contribution_kl": contribution_kl,
+
+                            "contribution_logp_gap": (
+                                contribution_logp_gap
+                            ),
+                        }
+                    )
 
             scene_hidden_ghost = None
             if run_ghost_pass:
@@ -1004,6 +1137,7 @@ class Server(object):
             'matched_reset_at_reintegration': matched_reset_at_reintegration,
             'fuse_attention':       fuse_attention_summary,
             'recovery_timestep_detail': recovery_timestep_detail,
+            "modality_contribution_timestep_detail": modality_contribution_timestep_detail,
             **absence_results,
         }
 

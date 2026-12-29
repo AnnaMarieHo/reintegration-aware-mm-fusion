@@ -469,6 +469,17 @@ def parse_args():
         ),
     )
 
+    parser.add_argument(
+        "--reint_collect_modality_contribution",
+        action="store_true",
+        help=(
+            "During reintegration eval, measure instantaneous counterfactual "
+            "modality contribution at every timestep. The full-modality and "
+            "modality-removed utterance are evaluated from the same stable "
+            "scene-GRU history so the measurement is not contaminated by "
+            "accumulated missingness."
+        ),
+    )
     #------------------------------------------------------------------------------------------------
     args = parser.parse_args()
     return args
